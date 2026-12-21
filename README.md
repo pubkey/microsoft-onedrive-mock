@@ -39,6 +39,16 @@ server.close();
 
 ```
 
+### Simulate the response times of OneDrive
+
+By default the mock answers almost immediately. Set `simulateDelay` to `true` to make each operation take about as long as on the real Microsoft Graph API:
+
+```typescript
+const server = startServer(3000, 'localhost', { simulateDelay: true });
+```
+
+The times were measured once on the real API with a personal OneDrive and small files. For example, reading metadata takes about 0.25 seconds and creating or uploading a file 0.45 seconds. They vary randomly within the measured range and do not depend on the file size.
+
 ## Tech
 
 - TypeScript

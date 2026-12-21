@@ -1,404 +1,442 @@
 import express, { Request, Response } from 'express';
-import { driveStore } from '../store';
+import { DRIVE_ID, driveStore } from '../store';
+import { DriveItem } from '../types';
+import {
+    CACHE_NO_STORE,
+    CACHE_PRIVATE,
+    getDownloadUrl,
+    getServerUrl,
+    selectFields,
+    sendBadRequest,
+    sendCreatedItem,
+    sendError,
+    sendIfMatchFailed,
+    sendInvalidRequest,
+    sendItem,
+    sendItemNotFound,
+    sendNameExists,
+    sendNotModifiedIfMatches,
+    sendNotSupported,
+    toApiItem
+} from '../responses';
+
+const CONFLICT_BEHAVIOR = '@microsoft.graph.conflictBehavior';
+
+/** Ids look like '0123456789ABCDEF!s' + 32 hex characters, other values are rejected with a 400 instead of a 404 */
+const isValidId = (id: string) => id === 'root' || /^[0-9a-f]{1,16}!(s[0-9a-f]{32}|\d+)$/i.test(id);
+
+function getBody(req: Request): Buffer {
+    if (req.rawBody !== undefined) return Buffer.from(req.rawBody as Buffer);
+    return Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+}
+
+/** Returns the item, or sends the error and returns null */
+function findItem(res: Response, id: string): DriveItem | null {
+    if (!isValidId(id)) {
+        sendInvalidRequest(res);
+        return null;
+    }
+    const item = driveStore.getItem(id);
+    if (!item) sendItemNotFound(res);
+    return item;
+}
+
+/** Returns true if the name can be used, or sends the error and returns false */
+function checkName(res: Response, name: unknown): name is string {
+    if (typeof name !== 'string' || name.length === 0) {
+        sendInvalidRequest(res, 'The item must have a name.');
+        return false;
+    }
+    if (name.includes('/')) {
+        sendInvalidRequest(res, 'The item name cannot contain a \'/\'');
+        return false;
+    }
+    const invalid = name.match(/["*:<>?\\|]/);
+    if (invalid) {
+        sendInvalidRequest(res, `The provided name contains invalid character '${invalid[0]}'.`);
+        return false;
+    }
+    if (name.trim() !== name) {
+        sendInvalidRequest(res, 'The provided name cannot contain leading, or trailing, spaces.');
+        return false;
+    }
+    if (name.endsWith('.')) {
+        sendInvalidRequest(res);
+        return false;
+    }
+    return true;
+}
+
+/** Returns the filtered items, or sends the error and returns null */
+function applyFilter(res: Response, items: DriveItem[], filter: string): DriveItem[] | null {
+    const match = filter.trim().match(/^(\w+)\s+(eq|ne|gt|ge|lt|le)\s+(.+)$/);
+    const operators: Record<string, string> = {
+        eq: 'Equal', ne: 'NotEqual', gt: 'GreaterThan', ge: 'GreaterThanOrEqual', lt: 'LessThan', le: 'LessThanOrEqual'
+    };
+    if (match && (match[1] === 'lastModifiedDateTime' || match[1] === 'createdDateTime')) {
+        // Filtering by time is not possible, with and without quotes
+        if (match[3].startsWith('\'')) {
+            sendBadRequest(res, 'Invalid filter clause: A binary operator with incompatible types was detected. ' +
+                `Found operand types 'Edm.DateTimeOffset' and 'Edm.String' for operator kind '${operators[match[2]]}'.`);
+        } else {
+            sendInvalidRequest(res);
+        }
+        return null;
+    }
+    const name = match && match[1] === 'name' && match[2] === 'eq' && match[3].match(/^'(.*)'$/);
+    if (!name) {
+        sendNotSupported(res);
+        return null;
+    }
+    const value = name[1].replace(/''/g, '\'').toLowerCase();
+    return items.filter(item => item.name.toLowerCase() === value);
+}
+
+const compare = (a: string, b: string) => a < b ? -1 : (a > b ? 1 : 0);
+const compareNames = (a: DriveItem, b: DriveItem) => compare(a.name.toLowerCase(), b.name.toLowerCase());
+
+/** Returns the sorted items, or sends the error and returns null. The default order is by name. */
+function applyOrderBy(res: Response, items: DriveItem[], orderBy = 'name'): DriveItem[] | null {
+    const sorters: ((a: DriveItem, b: DriveItem) => number)[] = [];
+    for (const part of orderBy.split(',')) {
+        const [field, direction] = part.trim().split(/\s+/);
+        if (field === 'size') {
+            sendError(res, 501, 'notSupported', 'The property SMTotalFileStreamSize is not supported for OrderBy.');
+            return null;
+        }
+        if (field !== 'name' && field !== 'lastModifiedDateTime') {
+            sendNotSupported(res);
+            return null;
+        }
+        const factor = direction === 'desc' ? -1 : 1;
+        const sorter = field === 'name'
+            ? compareNames
+            : (a: DriveItem, b: DriveItem) => compare(a.lastModifiedDateTime, b.lastModifiedDateTime);
+        sorters.push((a, b) => factor * sorter(a, b));
+    }
+    return items.slice().sort((a, b) => {
+        for (const sorter of sorters) {
+            const result = sorter(a, b);
+            if (result !== 0) return result;
+        }
+        return 0;
+    });
+}
+
+/** Creates the missing folders of a path. Sends the error and returns null if that is not possible. */
+function ensureFolders(res: Response, parent: DriveItem, names: string[]): DriveItem | null {
+    let current = parent;
+    for (const name of names) {
+        const existing = driveStore.getItemByName(current.id, name);
+        if (existing && !existing.folder) {
+            sendNameExists(res);
+            return null;
+        }
+        current = existing || driveStore.createItem({ name, parentId: current.id, isFolder: true });
+    }
+    return current;
+}
 
 export const createV1Router = () => {
     const app = express.Router();
 
-    // Helper to apply ?$select=id,name
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const applySelect = (item: any, selectQuery?: string | string[] | qs.ParsedQs | qs.ParsedQs[]) => {
-        if (!selectQuery || typeof selectQuery !== 'string') return item;
-        const fields = selectQuery.split(',').map(f => f.trim());
-        if (fields.length === 0) return item;
-
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const result: any = {};
-        for (const field of fields) {
-            if (item[field] !== undefined) {
-                result[field] = item[field];
+    // All JSON responses have an @odata.context
+    app.use((req, res, next) => {
+        const originalJson = res.json;
+        res.json = function (body) {
+            if (res.statusCode < 300 && body && typeof body === 'object') {
+                body = { '@odata.context': 'https://graph.microsoft.com/v1.0/$metadata#driveItem', ...body };
+                if (!res.getHeader('Cache-Control')) {
+                    res.setHeader('Cache-Control', CACHE_NO_STORE);
+                }
             }
-        }
-        return result;
-    };
+            return originalJson.call(this, body);
+        };
+        next();
+    });
 
-    // GET /me/drive/root
-    app.get('/v1.0/me/drive/root', (req: Request, res: Response) => {
-        const root = driveStore.getItem('root');
-        if (!root) return res.status(404).json({ error: { message: "Root not found" } });
-        res.json(applySelect(root, req.query.$select as string));
+    // /me/drive/root is the same as /me/drive/items/root
+    app.use((req, res, next) => {
+        req.url = req.url.replace(/^\/v1\.0\/me\/drive\/root(?=[/:?]|$)/, '/v1.0/me/drive/items/root');
+        next();
+    });
+
+    /**
+     * Path-based addressing: /me/drive/items/{id}:/folder/file.json:/content
+     * If the item exists, the url is changed to the id of the item, so that the normal routes are used.
+     */
+    app.use((req, res, next) => {
+        const [path, query] = [req.url.split('?')[0], req.url.split('?').slice(1).join('?')];
+        const match = path.match(/^\/v1\.0\/me\/drive\/items\/([^/:]+):\/(.+?)(?::(?:\/(.*))?)?$/);
+        if (!match) return next();
+
+        let names: string[];
+        try {
+            // A backslash also separates folders
+            names = match[2].split('/').map(decodeURIComponent).flatMap(name => name.split('\\')).filter(name => name.length > 0);
+        } catch {
+            sendInvalidRequest(res);
+            return;
+        }
+        const action = match[3];
+        const parent = findItem(res, decodeURIComponent(match[1]));
+        if (!parent) return;
+
+        let item: DriveItem | null = parent;
+        for (const name of names) {
+            item = item && driveStore.getItemByName(item.id, name);
+        }
+
+        const isUpload = action === 'content' && req.method === 'PUT';
+        const isUploadSession = action === 'createUploadSession' && req.method === 'POST';
+        if (isUploadSession || (isUpload && !item)) {
+            const fileName = names[names.length - 1];
+            const dangerous = names.join('').match(/[*<>?]/);
+            if (dangerous) {
+                sendInvalidRequest(res, `A potentially dangerous Request.Path value was detected from the client (${dangerous[0]}).`);
+                return;
+            }
+            if (!names.every(name => checkName(res, name))) return;
+            const folder = ensureFolders(res, parent, names.slice(0, -1));
+            if (!folder) return;
+
+            if (isUploadSession) {
+                const session = driveStore.createUploadSession(folder.id, fileName);
+                const uploadUrl = `${getServerUrl(req)}/v1.0${session.uploadUrl}`;
+                res.setHeader('Location', uploadUrl);
+                res.status(200).json({
+                    uploadUrl,
+                    expirationDateTime: session.expirationDateTime,
+                    nextExpectedRanges: ['0-']
+                });
+                return;
+            }
+            const created = driveStore.createItem({
+                name: fileName,
+                parentId: folder.id,
+                content: getBody(req)
+            });
+            sendItem(req, res, created, 201);
+            return;
+        }
+
+        if (!item) {
+            sendItemNotFound(res);
+            return;
+        }
+        req.url = `/v1.0/me/drive/items/${item.id}${action ? '/' + action : ''}${query ? '?' + query : ''}`;
+        next();
     });
 
     // GET /me/drive/items/{id}
     app.get('/v1.0/me/drive/items/:itemId', (req: Request, res: Response) => {
-        let itemId = req.params.itemId as string;
-        if (itemId === 'root') itemId = 'root'; // Already handled if just mapping
-
-        const item = driveStore.getItem(itemId);
-        if (!item) {
-            res.status(404).json({ error: { code: "itemNotFound", message: "Item not found" } });
-            return;
-        }
-        res.json(applySelect(item, req.query.$select as string));
+        const item = findItem(res, req.params.itemId as string);
+        if (!item) return;
+        if (sendNotModifiedIfMatches(req, res, item.eTag)) return;
+        sendItem(req, res, item);
     });
 
     // GET /me/drive/items/{id}/children
     app.get('/v1.0/me/drive/items/:itemId/children', (req: Request, res: Response) => {
-        const itemId = req.params.itemId as string;
-        let children = driveStore.listItems(itemId);
+        const folder = findItem(res, req.params.itemId as string);
+        if (!folder) return;
+        if (!folder.folder) {
+            sendError(res, 422, 'notSupported', 'Children cannot be listed from an item that is not a folder', 'unprocessableEntity');
+            return;
+        }
 
-        // Basic OData $filter support for lastModifiedDateTime (RxDB sync)
-        if (req.query.$filter && typeof req.query.$filter === 'string') {
-            const filterStr = req.query.$filter;
-            // Support formats like: lastModifiedDateTime ge '2026-03-07T16:41:28.611Z'
-            const match = filterStr.match(/lastModifiedDateTime\s+(ge|gt|le|lt|eq)\s+'?([^'\s]+)'?/);
-            if (match) {
-                const operator = match[1];
-                const dateVal = match[2];
-                children = children.filter(c => {
-                    const cTime = c.lastModifiedDateTime || "";
-                    if (operator === 'ge') return cTime >= dateVal;
-                    if (operator === 'gt') return cTime > dateVal;
-                    if (operator === 'le') return cTime <= dateVal;
-                    if (operator === 'lt') return cTime < dateVal;
-                    if (operator === 'eq') return cTime === dateVal;
-                    return true;
-                });
-            } else {
-                // For unsupported filters, return 400 to match real API strictness
-                res.status(400).json({
-                    error: {
-                        code: 'invalidRequest',
-                        message: 'Invalid request'
-                    }
-                });
+        for (const option of ['$skip', '$count']) {
+            if (req.query[option] !== undefined && req.query[option] !== 'false') {
+                sendInvalidRequest(res, `${option} is not supported on this API. Only URLs returned by the API can be used to page.`);
                 return;
             }
         }
 
-        // Basic OData $orderby support
-        if (req.query.$orderby && typeof req.query.$orderby === 'string') {
-            const descending = req.query.$orderby.includes('desc');
-            children.sort((a, b) => {
-                const timeA = a.lastModifiedDateTime || "";
-                const timeB = b.lastModifiedDateTime || "";
-                if (timeA === timeB) {
-                    return a.name > b.name ? 1 : -1;
-                }
-                if (descending) return timeA < timeB ? 1 : -1;
-                return timeA > timeB ? 1 : -1;
-            });
+        let children: DriveItem[] | null = driveStore.listItems(folder.id);
+        if (typeof req.query.$filter === 'string') {
+            children = applyFilter(res, children, req.query.$filter);
+            if (!children) return;
         }
+        children = applyOrderBy(res, children, req.query.$orderby as string | undefined);
+        if (!children) return;
 
-        // Basic OData $top support and $skip REJECTION
-        let skip = 0;
-        if (req.query.$skip && typeof req.query.$skip === 'string') {
-            res.status(400).json({
-                error: {
-                    code: 'invalidRequest',
-                    message: '$skip is not supported on this API. Only URLs returned by the API can be used to page.'
-                }
-            });
-            return;
-        }
-
-        // Basic OData $top support and $skipToken pagination
-        if (req.query.$skipToken && typeof req.query.$skipToken === 'string') {
-            const parsedToken = parseInt(req.query.$skipToken, 10);
-            if (!isNaN(parsedToken)) skip = parsedToken;
-        }
-
-        let hasMore = false;
-        let nextSkipToken = 0;
-
-        if (req.query.$top && typeof req.query.$top === 'string') {
-            const top = parseInt(req.query.$top, 10);
-            if (!isNaN(top)) {
-                if (skip + top < children.length) {
-                    hasMore = true;
-                    nextSkipToken = skip + top;
-                }
-                children = children.slice(skip, skip + top);
-            }
-        } else if (skip > 0) {
-            children = children.slice(skip);
-        }
-
-        const mappedChildren = children.map(c => applySelect(c, req.query.$select as string));
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const response: any = { value: mappedChildren };
-
-        if (hasMore) {
-            const host = req.headers.host || 'localhost';
-            const protocol = req.protocol || 'http';
-            const baseBaseUrl = `${protocol}://${host}`;
-            const url = new URL(req.originalUrl || req.url, baseBaseUrl);
-            url.searchParams.set('$skipToken', nextSkipToken.toString());
+        // Paging with $top and the $skiptoken of the @odata.nextLink
+        const skipToken = req.query.$skiptoken || req.query.$skipToken;
+        const skip = parseInt(skipToken as string, 10) || 0;
+        const top = parseInt(req.query.$top as string, 10);
+        const end = isNaN(top) ? children.length : skip + top;
+        const response: Record<string, unknown> = {};
+        if (top > 0 && end < children.length) {
+            const url = new URL(req.originalUrl, getServerUrl(req));
+            url.searchParams.delete('$skipToken');
+            url.searchParams.set('$skiptoken', end.toString());
             response['@odata.nextLink'] = url.toString();
         }
-
-        if (req.query.$count === 'true') {
-            res.status(400).json({
-                error: {
-                    code: 'invalidRequest',
-                    message: '$count is not supported on this API. Only URLs returned by the API can be used to page.'
-                }
-            });
-            return;
-        }
-
+        response.value = children.slice(skip, end).map(child => selectFields(req, child));
         res.json(response);
     });
 
-    // GET /me/drive/root/search(q='query')
-    app.get('/v1.0/me/drive/root/search\\(q=\':query\'\\)', (req: Request, res: Response) => {
-        let query = (req.params.query as string) || "";
-        // Strip out the trailing quote matching if it caught the literal '
-        if (query.endsWith("'")) query = query.slice(0, -1);
-        query = query.toLowerCase();
-
-        // recursively find items
-        const allItems = driveStore.getAllItems();
-        const results = allItems.filter(item => item.name.toLowerCase().includes(query) && item.id !== 'root');
-
-        const mappedResults = results.map(c => applySelect(c, req.query.$select as string));
-        res.json({ value: mappedResults });
+    // GET /me/drive/items/{id}/search(q='query')
+    app.get('/v1.0/me/drive/items/:itemId/search\\(q=\':query\'\\)', (req: Request, res: Response) => {
+        const folder = findItem(res, req.params.itemId as string);
+        if (!folder) return;
+        const query = ((req.params.query as string) || '').replace(/'$/, '').toLowerCase();
+        const results = driveStore.getAllItems().filter(item => {
+            return item.id !== folder.id &&
+                item.name.toLowerCase().includes(query) &&
+                driveStore.isInside(item, folder.id);
+        });
+        res.json({ value: results.map(item => selectFields(req, item)) });
     });
 
     // POST /me/drive/items/{parent-id}/children (Create Metadata / Folder)
     app.post('/v1.0/me/drive/items/:itemId/children', (req: Request, res: Response) => {
         const parentId = req.params.itemId as string;
-        const body = req.body || {};
-
-        let parentItem = driveStore.getItem(parentId);
-        if (!parentItem && parentId === 'root') {
-            parentItem = driveStore.createItem({ id: 'root', name: 'root' }, true);
-        } else if (!parentItem) {
-            res.status(404).json({ error: { code: "itemNotFound", message: "Parent not found" } });
+        if (!isValidId(parentId)) {
+            sendError(res, 500, 'generalException', 'General exception while processing');
             return;
         }
+        const parent = findItem(res, parentId);
+        if (!parent) return;
+
+        const body = req.body || {};
+        if (!checkName(res, body.name)) return;
 
         const isFolder = !!body.folder;
-        const newItem = driveStore.createItem({
-            name: body.name || "Untitled",
-            parentReference: { id: parentId },
-            ...body
-        }, isFolder);
-
-        res.status(201).json(applySelect(newItem, req.query.$select as string));
+        const conflictBehavior = body[CONFLICT_BEHAVIOR] || 'fail';
+        const existing = driveStore.getItemByName(parent.id, body.name);
+        let name = body.name;
+        if (existing) {
+            if (conflictBehavior === 'rename') {
+                name = driveStore.getFreeName(parent.id, name);
+            } else if (conflictBehavior === 'replace' && !isFolder && existing.file) {
+                sendItem(req, res, driveStore.updateContent(existing, Buffer.alloc(0)));
+                return;
+            } else {
+                sendNameExists(res);
+                return;
+            }
+        }
+        sendCreatedItem(req, res, driveStore.createItem({
+            name,
+            parentId: parent.id,
+            isFolder
+        }));
     });
 
     // DELETE /me/drive/items/{id}
     app.delete('/v1.0/me/drive/items/:itemId', (req: Request, res: Response) => {
-        const fileId = req.params.itemId as string;
-        if (fileId === 'root') {
-            res.status(400).json({ error: { message: "Cannot delete root" } });
+        const item = findItem(res, req.params.itemId as string);
+        if (!item) return;
+        if (driveStore.isRoot(item)) {
+            sendInvalidRequest(res, 'Cannot delete root');
             return;
         }
+        if (sendIfMatchFailed(req, res, item, false)) return;
 
-        const item = driveStore.getItem(fileId);
-        if (!item) {
-            res.status(404).json({ error: { code: "itemNotFound", message: "Item not found" } });
-            return;
-        }
-
-        const ifMatch = req.header('If-Match');
-        if (ifMatch && ifMatch !== item.eTag) {
-            res.status(409).json({ error: { code: "preconditionFailed", message: "ETag mismatch" } });
-            return;
-        }
-
-        driveStore.deleteItem(fileId);
+        driveStore.deleteItem(item.id);
+        res.setHeader('Cache-Control', CACHE_PRIVATE);
         res.status(204).send();
     });
 
     // PATCH /me/drive/items/{id}
     app.patch('/v1.0/me/drive/items/:itemId', (req: Request, res: Response) => {
-        const fileId = req.params.itemId as string;
-        if (fileId === 'root') {
-            res.status(400).json({ error: { message: "Cannot modify root" } });
+        const item = findItem(res, req.params.itemId as string);
+        if (!item) return;
+        if (driveStore.isRoot(item)) {
+            sendInvalidRequest(res, 'Cannot modify root');
             return;
         }
+        if (sendIfMatchFailed(req, res, item, false)) return;
 
-        const item = driveStore.getItem(fileId);
-        if (!item) {
-            res.status(404).json({ error: { code: "itemNotFound", message: "Item not found" } });
-            return;
+        const body = req.body || {};
+        let name: string | undefined;
+        if (body.name !== undefined) {
+            if (!checkName(res, body.name)) return;
+            name = body.name;
+        }
+        let parentId: string | undefined;
+        if (body.parentReference?.id) {
+            const parent = findItem(res, body.parentReference.id);
+            if (!parent) return;
+            parentId = parent.id;
         }
 
-        const ifMatch = req.header('If-Match');
-        if (ifMatch && ifMatch !== item.eTag) {
-            res.status(409).json({ error: { code: "preconditionFailed", message: "ETag mismatch" } });
-            return;
+        const targetParentId = parentId || item.parentReference!.id!;
+        const existing = driveStore.getItemByName(targetParentId, name || item.name);
+        if (existing && existing.id !== item.id) {
+            if (body[CONFLICT_BEHAVIOR] !== 'rename') {
+                sendNameExists(res);
+                return;
+            }
+            name = driveStore.getFreeName(targetParentId, name || item.name);
         }
-
-        const updates = req.body;
-        const updatedItem = driveStore.updateItem(fileId, updates);
-
-        res.status(200).json(applySelect(updatedItem, req.query.$select as string));
+        sendItem(req, res, driveStore.updateMetadata(item, { name, parentId }));
     });
 
     // GET /me/drive/items/{id}/content
     app.get('/v1.0/me/drive/items/:itemId/content', (req: Request, res: Response) => {
-        const fileId = req.params.itemId as string;
-        const file = driveStore.getItem(fileId);
-
-        if (!file || file.folder) {
-            res.status(404).json({ error: { code: "itemNotFound", message: "File not found" } });
+        const item = findItem(res, req.params.itemId as string);
+        if (!item) return;
+        if (!item.file) {
+            sendItemNotFound(res);
             return;
         }
-
-        if (file.file?.mimeType) {
-            res.setHeader('Content-Type', file.file.mimeType);
-        }
-
-        if (file.content === undefined) {
-            res.send("");
-            return;
-        }
-
-        if (Buffer.isBuffer(file.content)) {
-            res.send(file.content);
-        } else if (typeof file.content === 'object') {
-            res.json(file.content);
-        } else {
-            res.send(file.content);
-        }
-    });
-
-    // Path-based Addressing
-    app.get('/v1.0/me/drive/items/:parentId\\:/:filename', (req: Request, res: Response) => {
-        const params = req.params as Record<string, string>;
-        const parentId = params.parentId;
-        let filename = params.filename;
-
-        // Express has already URL-decoded req.params, do not decode again
-        if (filename.endsWith(':')) filename = filename.slice(0, -1);
-
-        const parentObj = driveStore.getItem(parentId) || (parentId === 'root' ? driveStore.getItem('root') : null);
-        if (!parentObj) {
-            return res.status(404).json({ error: { code: "itemNotFound", message: "Parent not found" } });
-        }
-
-        const child = driveStore.getItemByName(parentId, filename);
-        if (!child) {
-            return res.status(404).json({ error: { code: "itemNotFound", message: "Item not found" } });
-        }
-
-        res.status(200).json(applySelect(child, req.query.$select as string));
-    });
-
-    app.get('/v1.0/me/drive/root\\:/:filename', (req: Request, res: Response) => {
-        const params = req.params as Record<string, string>;
-        let filename = params.filename;
-
-        // Express has already URL-decoded req.params, do not decode again
-        if (filename.endsWith(':')) filename = filename.slice(0, -1);
-
-        const child = driveStore.getItemByName('root', filename);
-        if (!child) {
-            return res.status(404).json({ error: { code: "itemNotFound", message: "Item not found" } });
-        }
-
-        res.status(200).json(applySelect(child, req.query.$select as string));
-    });
-
-    // PUT /me/drive/items/{parent-id}:/{filename}:/content
-    app.put('/v1.0/me/drive/items/:parentId\\:/:filename\\:/content', (req: Request, res: Response) => {
-        const parentId = req.params.parentId as string;
-        const filename = req.params.filename as string;
-
-        // Find existing or create
-        const children = driveStore.listItems(parentId);
-        let item = children.find(c => c.name === filename);
-
-        const content = req.rawBody !== undefined ? req.rawBody : req.body;
-        const headerMime = req.headers['content-type'];
-        const mimeType = (Array.isArray(headerMime) ? headerMime[0] : headerMime) || 'application/octet-stream';
-
-        const isNew = !item;
-
-        if (item) {
-            const ifMatch = req.header('If-Match');
-            if (ifMatch && ifMatch !== item.eTag) {
-                res.status(412).json({ error: { code: "PreconditionFailed", message: "ETag mismatch" } });
-                return;
-            }
-
-            // Update
-            const size = content ? (Buffer.isBuffer(content) || typeof content === 'string' ? content.length : JSON.stringify(content).length) : 0;
-            item = driveStore.updateItem(item.id, { content, file: { mimeType }, size })!;
-        } else {
-            // Create
-            item = driveStore.createItem({
-                name: filename,
-                parentReference: { id: parentId },
-                content,
-                file: { mimeType },
-                size: content ? (Buffer.isBuffer(content) || typeof content === 'string' ? content.length : JSON.stringify(content).length) : 0
-            });
-        }
-
-        res.status(isNew ? 201 : 200).json(applySelect(item, req.query.$select as string));
+        if (sendNotModifiedIfMatches(req, res, item.cTag)) return;
+        res.setHeader('Cache-Control', CACHE_PRIVATE);
+        /**
+         * On the real API, the download is on another host. Clients do not send the
+         * Authorization header there when they follow the redirect. The mock only has one host,
+         * so the download route must know that the header comes from a redirect.
+         */
+        res.setHeader('Location', getDownloadUrl(req, item) + '&redirected=true');
+        res.status(302).end();
     });
 
     // PUT /me/drive/items/{id}/content
     app.put('/v1.0/me/drive/items/:itemId/content', (req: Request, res: Response) => {
-        const itemId = req.params.itemId as string;
-        let item = driveStore.getItem(itemId);
-
-        if (!item || item.folder) {
-            res.status(404).json({ error: { code: "itemNotFound", message: "Item not found" } });
+        const item = findItem(res, req.params.itemId as string);
+        if (!item) return;
+        if (!item.file) {
+            sendItemNotFound(res);
             return;
         }
-
-        const ifMatch = req.header('If-Match');
-        if (ifMatch && ifMatch !== item.eTag) {
-            res.status(412).json({ error: { code: "PreconditionFailed", message: "ETag mismatch" } });
-            return;
-        }
-
-        const content = req.rawBody !== undefined ? req.rawBody : req.body;
-        const headerMime = req.headers['content-type'];
-        const mimeType = (Array.isArray(headerMime) ? headerMime[0] : headerMime) || item.file?.mimeType || 'application/octet-stream';
-
-        const size = content ? (Buffer.isBuffer(content) || typeof content === 'string' ? content.length : JSON.stringify(content).length) : 0;
-        item = driveStore.updateItem(item.id, { content, file: { mimeType }, size })!;
-
-        res.status(200).json(applySelect(item, req.query.$select as string));
+        if (sendIfMatchFailed(req, res, item, true)) return;
+        sendItem(req, res, driveStore.updateContent(item, getBody(req)));
     });
 
-    // Delta Query
-    // GET /me/drive/root/delta
-    app.get('/v1.0/me/drive/root/delta', (req: Request, res: Response) => {
-        const tokenStr = req.query.token as string;
-
-        let token: string | undefined = undefined;
-        if (tokenStr) token = tokenStr;
-
-        const result = driveStore.getDelta(token);
-
-        const host = req.headers.host || 'localhost';
-        const protocol = req.protocol || 'http';
-        const baseUrl = `${protocol}://${host}`;
-
+    // GET /me/drive/items/{id}/delta
+    app.get('/v1.0/me/drive/items/:itemId/delta', (req: Request, res: Response) => {
+        const folder = findItem(res, req.params.itemId as string);
+        if (!folder) return;
+        const result = driveStore.getDelta(folder, req.query.token as string | undefined);
+        const path = driveStore.isRoot(folder) ? 'root' : `items/${folder.id}`;
         res.json({
-            '@odata.context': `${baseUrl}/v1.0/$metadata#Collection(driveItem)`,
-            '@odata.deltaLink': `${baseUrl}/v1.0/me/drive/root/delta?token=${result.deltaLink}`,
-            value: result.items
+            '@odata.deltaLink': `${getServerUrl(req)}/v1.0/me/drive/${path}/delta?token=${result.token}`,
+            value: result.items.map(item => toApiItem(req, item))
         });
     });
 
-    // ==========================================
-    // MISSING ENDPOINTS IMPLEMENTATION
-    // ==========================================
-
     // --- Drives & Shared Content ---
+    const user = { user: { id: DRIVE_ID.toLowerCase(), displayName: 'Mock User' } };
+    const created = new Date().toISOString().replace(/\.\d+Z$/, 'Z');
     const defaultDrive = {
-        id: "b!default-mock-drive-id",
-        driveType: "personal",
-        name: "OneDrive",
-        owner: { user: { id: "user1", displayName: "Mock User" } }
+        createdDateTime: created,
+        description: '',
+        id: DRIVE_ID,
+        lastModifiedDateTime: created,
+        name: 'OneDrive',
+        webUrl: 'https://onedrive.live.com/',
+        driveType: 'personal',
+        createdBy: user,
+        lastModifiedBy: user,
+        owner: user,
+        quota: { deleted: 0, remaining: 5368709120, state: 'normal', total: 5368709120, used: 0 }
     };
+
+    app.get('/v1.0/me/drive', (req, res) => {
+        res.json(defaultDrive);
+    });
 
     app.get('/v1.0/me/drives', (req, res) => {
         res.json({ value: [defaultDrive] });
@@ -408,42 +446,34 @@ export const createV1Router = () => {
         res.json(defaultDrive);
     });
 
-    app.get('/v1.0/me/drive/sharedWithMe', (req, res) => {
-        res.json({ value: [] });
-    });
-
-    app.get('/v1.0/me/drive/recent', (req, res) => {
-        res.json({ value: [] });
-    });
-
-    app.get('/v1.0/me/drive/following', (req, res) => {
+    app.get(['/v1.0/me/drive/sharedWithMe', '/v1.0/me/drive/recent', '/v1.0/me/drive/following'], (req, res) => {
         res.json({ value: [] });
     });
 
     // --- Special Folders ---
     app.get('/v1.0/me/drive/special/:folderName', (req, res) => {
-        const root = driveStore.getItem('root');
-        if (!root) return res.status(404).json({ error: { message: "Not found" } });
-        res.json(root);
+        sendItem(req, res, driveStore.getItem('root')!);
     });
 
     // --- Advanced Item Operations ---
     app.post('/v1.0/me/drive/items/:itemId/copy', (req, res) => {
-        const itemId = req.params.itemId;
-        const item = driveStore.getItem(itemId);
-        if (!item) return res.status(404).json({ error: { message: "Not found" } });
+        const item = findItem(res, req.params.itemId);
+        if (!item) return;
+        const parent = findItem(res, req.body?.parentReference?.id || item.parentReference?.id || 'root');
+        if (!parent) return;
 
-        const host = req.headers.host || 'localhost';
-        const protocol = req.protocol || 'http';
-        const baseUrl = `${protocol}://${host}`;
-
-        res.setHeader('Location', `${baseUrl}/v1.0/monitor/mock-copy-job-12345`);
-        res.status(202).json({});
+        // The real API copies in the background and reports errors like an existing name only at the monitor url
+        const name = req.body?.name || item.name;
+        if (!driveStore.getItemByName(parent.id, name)) {
+            driveStore.copyItem(item, parent.id, name);
+        }
+        res.setHeader('Location', `${getServerUrl(req)}/v1.0/monitor/mock-copy-job-12345`);
+        res.setHeader('Cache-Control', CACHE_PRIVATE);
+        res.status(202).end();
     });
 
     app.post('/v1.0/me/drive/items/:itemId/createLink', (req, res) => {
-        const item = driveStore.getItem(req.params.itemId);
-        if (!item) return res.status(404).json({ error: { message: "Not found" } });
+        if (!findItem(res, req.params.itemId)) return;
         res.json({
             id: "mock-link-id",
             roles: ["write"],
@@ -491,35 +521,6 @@ export const createV1Router = () => {
         res.json({ value: [] });
     });
 
-    // --- Upload Sessions ---
-    const handleCreateUploadSession = (parentId: string, filename: string, req: express.Request, res: express.Response) => {
-        const parentObj = driveStore.getItem(parentId) || (parentId === 'root' ? driveStore.getItem('root') : null);
-        if (!parentObj) {
-            return res.status(404).json({ error: { code: "itemNotFound", message: "Parent not found" } });
-        }
-
-        const session = driveStore.createUploadSession(parentId, filename);
-
-        const host = req.headers.host || 'localhost';
-        const protocol = req.protocol || 'http';
-        const baseUrl = `${protocol}://${host}`;
-
-        res.status(200).json({
-            uploadUrl: `${baseUrl}/v1.0${session.uploadUrl}`,
-            expirationDateTime: session.expirationDateTime
-        });
-    };
-
-    app.post('/v1.0/me/drive/items/:parentId\\:/:filename\\:/createUploadSession', (req, res) => {
-        const params = req.params as Record<string, string>;
-        handleCreateUploadSession(params.parentId, params.filename, req, res);
-    });
-
-    app.post('/v1.0/me/drive/root\\:/:filename\\:/createUploadSession', (req, res) => {
-        const params = req.params as Record<string, string>;
-        handleCreateUploadSession('root', params.filename, req, res);
-    });
-
     // --- Subscriptions ---
     app.post('/v1.0/subscriptions', (req, res) => {
         res.status(201).json({
@@ -533,14 +534,65 @@ export const createV1Router = () => {
         res.json({ value: [] });
     });
 
-    app.put('/v1.0/upload-sessions/:sessionId', express.raw({ type: '*/*', limit: '50mb' }), (req, res) => {
-        const sessionId = req.params.sessionId;
+    // --- Upload Sessions ---
+    app.put('/v1.0/upload-sessions/:sessionId', (req, res) => {
+        const sessionId = req.params.sessionId as string;
         const session = driveStore.getUploadSession(sessionId);
-        if (!session) return res.status(404).json({ error: { message: "Session not found" } });
+        if (!session) {
+            sendItemNotFound(res);
+            return;
+        }
 
-        const item = driveStore.completeUploadSession(sessionId);
-        res.status(200).json(item);
+        session.received = Buffer.concat([session.received, getBody(req)]);
+        const total = parseInt(req.header('Content-Range')?.split('/')[1] || '', 10);
+        if (session.received.length < total) {
+            res.status(202).json({
+                expirationDateTime: session.expirationDateTime,
+                nextExpectedRanges: [`${session.received.length}-`]
+            });
+            return;
+        }
+
+        driveStore.deleteUploadSession(sessionId);
+        const existing = driveStore.getItemByName(session.parentId, session.filename);
+        if (existing) {
+            sendItem(req, res, driveStore.updateContent(existing, session.received));
+        } else {
+            sendItem(req, res, driveStore.createItem({
+                name: session.filename,
+                parentId: session.parentId,
+                content: session.received
+            }), 201);
+        }
     });
 
+    // Unknown routes
+    app.use('/v1.0', (req, res) => {
+        const segment = req.path.split('/').filter(Boolean).pop() || '';
+        sendBadRequest(res, `Resource not found for the segment '${segment}'.`);
+    });
+
+    return app;
+};
+
+/** The download urls work without a token, and return an error if the client sends one */
+export const createDownloadRouter = () => {
+    const app = express.Router();
+    app.get('/download/:itemId', (req: Request, res: Response) => {
+        res.setHeader('Cache-Control', 'private');
+        if (req.headers.authorization && req.query.redirected !== 'true') {
+            res.status(401).json({ error: { code: 'unauthenticated', message: 'Unauthenticated' } });
+            return;
+        }
+        const item = driveStore.getItem(req.params.itemId as string);
+        if (!item || !item.file) {
+            sendItemNotFound(res);
+            return;
+        }
+        // Has the same format as the eTag, but the number of the cTag
+        res.setHeader('ETag', item.cTag.replace('c:', ''));
+        res.setHeader('Content-Type', item.file.mimeType);
+        res.end(item.content);
+    });
     return app;
 };

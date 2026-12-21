@@ -1,8 +1,10 @@
 import express, { Request } from 'express';
 import cors from 'cors';
 import { driveStore } from './store';
-import { createV1Router } from './routes/v1';
+import { createDownloadRouter, createV1Router } from './routes/v1';
 import { handleBatchRequest } from './batch';
+import { EXPOSED_HEADERS, sendBadRequest, sendError } from './responses';
+import { simulateDelay } from './simulate-delay';
 import { AppConfig } from './types';
 
 export * from './types';
@@ -13,10 +15,16 @@ const createApp = (config: AppConfig = {}) => {
     }
 
     const app = express();
+    if (config.simulateDelay) {
+        // Must run before cors() to also delay the preflight requests
+        app.use(simulateDelay);
+    }
     app.use(cors({
-        // For downloads Microsoft uses specific headers sometimes, expose ETag
-        exposedHeaders: ['ETag', 'Date', 'Content-Length', 'Location']
+        exposedHeaders: EXPOSED_HEADERS,
+        maxAge: 86400,
+        optionsSuccessStatus: 200
     }));
+    app.disable('x-powered-by');
     app.set('etag', false);
 
     // Latency simulator
@@ -61,9 +69,6 @@ const createApp = (config: AppConfig = {}) => {
     // Explicit raw body for binary uploads (catch-all for other routes if not json/text)
     app.use(rawParser);
 
-    // Batch Route
-    app.post('/v1.0/$batch', handleBatchRequest);
-
     // Debug
     app.post('/debug/clear', (req, res) => {
         driveStore.clear();
@@ -75,6 +80,9 @@ const createApp = (config: AppConfig = {}) => {
         res.status(200).send('OK');
     });
 
+    // The download urls contain their own authentication
+    app.use(createDownloadRouter());
+
     // Auth Middleware
     const validTokens = ['valid-token', 'another-valid-token'];
     app.use((req, res, next) => {
@@ -84,30 +92,26 @@ const createApp = (config: AppConfig = {}) => {
         const authHeader = Array.isArray(authHeaderVal) ? authHeaderVal[0] : authHeaderVal;
 
         if (!authHeader) {
-            res.status(401).json({ error: { code: "unauthenticated", message: "Unauthorized: No token provided" } });
+            sendError(res, 401, 'InvalidAuthenticationToken', 'Access token is empty.');
             return;
         }
 
         const token = authHeader.split(' ')[1];
         if (!validTokens.includes(token)) {
-            res.status(401).json({ error: { code: "unauthenticated", message: "Unauthorized: Invalid token" } });
+            sendError(res, 401, 'InvalidAuthenticationToken', 'Protocol \'Bearer\' failed to validate because The token could not be read.');
             return;
         }
         next();
     });
 
+    app.post('/v1.0/$batch', handleBatchRequest);
     app.use(createV1Router());
 
     // Error handler for body-parser syntax errors
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     app.use((err: any, req: Request, res: express.Response, next: express.NextFunction) => {
         if (err instanceof SyntaxError && 'status' in err && err.status === 400 && 'body' in err) {
-            res.status(400).json({
-                error: {
-                    code: 'invalidRequest',
-                    message: err.message
-                }
-            });
+            sendBadRequest(res, 'Unable to read JSON request payload. Please ensure Content-Type header is set and payload is of valid JSON format.');
             return;
         }
         next(err);
