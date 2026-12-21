@@ -2,8 +2,9 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { setupTestEnvironment } from './config';
 
+// " * : < > ? \ | are not allowed in OneDrive
 const SPECIAL_CHARS = [
-    '%', '%41', '#', '?', '&', '+', ':', '*', '\\', ' ',
+    '%', '%41', '#', '&', '+', ' ',
     '.', ',', '~', '-', '_', '\'', '[', ']', '{', '}', 'ä', '😊'
 ];
 

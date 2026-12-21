@@ -2,6 +2,12 @@ export interface AppConfig {
     apiEndpoint?: string;
     serverLagBefore?: number;
     serverLagAfter?: number;
+    /**
+     * If true, each response takes about as long as the same operation
+     * takes on the real Microsoft Graph API.
+     * @default false
+     */
+    simulateDelay?: boolean;
 }
 
 declare global {
@@ -46,9 +52,10 @@ export interface DriveItem {
     };
     '@microsoft.graph.downloadUrl'?: string;
 
-    // Internal usage for mock state
-    content?: unknown;
-    [key: string]: unknown;
+    // Internal usage for mock state, never returned to the client
+    content?: Buffer;
+    version: number;
+    contentVersion: number;
 }
 
 export interface DeltaResponse {

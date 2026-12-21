@@ -88,7 +88,7 @@ describe('ETag and Conditional Operations (If-Match)', () => {
             headers: { ...headers, 'If-Match': invalidEtag }
         });
 
-        expect(deleteFail.status).toBe(409); // Conflict
+        expect(deleteFail.status).toBe(412);
 
         // Verification: file still exists
         const verifyRes = await fetch(`${baseUrl}/v1.0/me/drive/items/${fileId}`, { headers });
@@ -128,7 +128,7 @@ describe('ETag and Conditional Operations (If-Match)', () => {
             body: JSON.stringify({ name: 'renamed-' + filename })
         });
 
-        expect(patchFail.status).toBe(409);
+        expect(patchFail.status).toBe(412);
 
         // 3. Update with Correct ETag
         const patchSuccess = await fetch(`${baseUrl}/v1.0/me/drive/items/${fileId}`, {
