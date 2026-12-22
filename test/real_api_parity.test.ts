@@ -333,4 +333,107 @@ describe('Parity with the real Microsoft Graph API', () => {
         expect([unknownRoute.status, unknownRoute.message]).toEqual([400, 'Resource not found for the segment \'doesnotexist\'.']);
         expect((await request('GET', '/me/drive')).data.driveType).toBeTruthy();
     });
+    describe('caching and CORS headers', () => {
+        const NO_STORE = 'no-store, no-cache, max-age=0, private';
+        /** Cache-Control, Expires and Pragma can be read in browsers without being exposed */
+        const caching = (res: { headers: Headers }) => ['cache-control', 'expires', 'pragma'].map(name => res.headers.get(name));
+
+        it('should have the caching headers of the real API on errors', async () => {
+            const unknownId = await request('GET', item('doesnotexist'));
+            expect([unknownId.status, unknownId.code, unknownId.message]).toEqual([404, 'itemNotFound', 'Item not found']);
+            expect(caching(unknownId)).toEqual([NO_STORE, null, null]);
+            const unknownSegment = await request('GET', item(folder.id) + '/doesnotexist');
+            expect([unknownSegment.status, unknownSegment.code]).toEqual([404, 'itemNotFound']);
+
+            const file = await upload(randomName('.json'));
+            const outdated = await request('PATCH', item(file.id), { name: randomName() }, { 'If-Match': outdatedETag });
+            expect([outdated.status, ...caching(outdated)]).toEqual([412, NO_STORE, null, null]);
+            const name = randomName();
+            const create = () => request('POST', item(folder.id) + '/children', { name, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' });
+            await create();
+            const conflict = await create();
+            expect([conflict.status, ...caching(conflict)]).toEqual([409, 'private', null, null]);
+            const noToken = await request('GET', item(folder.id), undefined, {}, null);
+            expect([noToken.status, ...caching(noToken)]).toEqual([401, null, null, null]);
+
+            const invalidSelect = await request('GET', item(folder.id) + '?$select=id,,name');
+            expect([invalidSelect.status, invalidSelect.code, invalidSelect.message])
+                .toEqual([400, 'BadRequest', 'Parsing OData Select and Expand failed: An identifier was expected at position 3.']);
+            expect(caching(invalidSelect)).toEqual([null, null, null]);
+
+            const folderContent = await request('GET', item(folder.id) + '/content');
+            expect([folderContent.status, folderContent.code, ...caching(folderContent)]).toEqual([404, 'UnknownError', 'max-age=0, private', null, null]);
+            const search = await request('GET', item(folder.id) + `/search(q='${randomName()}')`);
+            expect(caching(search)).toEqual(['no-store', null, null]);
+        });
+
+        it('should handle upload sessions like the content server', async () => {
+            const send = (method: string, url: string, body?: Uint8Array, headers: Record<string, string> = {}) =>
+                fetch(url, { method, body: body as BodyInit | undefined, headers });
+            const start = async () => (await request('POST', byPath(randomName('.bin')) + ':/createUploadSession', {})).data.uploadUrl as string;
+            const contentServer = ['no-cache, no-store', '-1', 'no-cache'];
+
+            const url = await start();
+            const size = 327680;
+            // Chunks without a Content-Type are accepted
+            const chunk = await send('PUT', url, new Uint8Array(size).fill(97), { 'Content-Range': `bytes 0-${size - 1}/${size + 5}` });
+            expect(chunk.status).toBe(202);
+            expect(caching(chunk)).toEqual(contentServer);
+            expect((await chunk.json()).nextExpectedRanges).toEqual([`${size}-${size + 4}`]);
+            const status = await send('GET', url);
+            expect([status.status, (await status.json()).nextExpectedRanges]).toEqual([200, [`${size}-${size + 4}`]]);
+            const last = await send('PUT', url, new Uint8Array(5).fill(98), { 'Content-Range': `bytes ${size}-${size + 4}/${size + 5}` });
+            expect([last.status, (await last.json()).size]).toEqual([201, size + 5]);
+            const ended = await send('GET', url);
+            expect([ended.status, ...caching(ended)]).toEqual([404, ...contentServer]);
+            expect((await ended.json()).error).toEqual({ code: 'itemNotFound', message: 'The upload session was not found' });
+
+            const other = await start();
+            const cancel = await send('DELETE', other);
+            expect([cancel.status, ...caching(cancel)]).toEqual([204, ...contentServer]);
+            const afterCancel = await send('PUT', other, new Uint8Array(5), { 'Content-Range': 'bytes 0-4/5' });
+            expect([afterCancel.status, (await afterCancel.json()).error]).toEqual([404, { code: 'itemNotFound', message: 'The resource could not be found.' }]);
+
+            // The url is signed
+            const changed = url.slice(0, -1) + (url.endsWith('A') ? 'B' : 'A');
+            const tampered = await send('PUT', changed, new Uint8Array(5), { 'Content-Range': 'bytes 0-4/5' });
+            expect([tampered.status, ...caching(tampered)]).toEqual([401, 'private', null, null]);
+            expect((await tampered.json()).error.innerError.code).toBe('invalidSignature');
+        });
+
+        it('should send the download headers of the content server', async () => {
+            const file = await upload(randomName('.txt'), 'hello');
+            const renamed = (await request('PATCH', item(file.id), { name: 'my file.txt' })).data;
+            const guid = renamed.eTag.match(/\{[^}]+\}/)[0];
+            const download = await request('GET', item(file.id) + '/content');
+            expect(download.text).toBe('hello');
+            // The ETag is the eTag of the item, and not the cTag
+            expect(download.headers.get('etag')).toBe(renamed.eTag);
+            expect(download.headers.get('ctag')).toBe(`${guid},2,1`);
+            expect(download.headers.get('accept-ranges')).toBe('bytes');
+            expect(download.headers.get('content-disposition')).toBe('attachment;filename*=utf-8\'\'my%20file%2Etxt;filename="my file.txt"');
+
+            const url = (await request('GET', item(file.id))).data['@microsoft.graph.downloadUrl'];
+            const range = await fetch(url, { headers: { Range: 'bytes=1-2' } });
+            expect([range.status, await range.text()]).toEqual([206, 'el']);
+            // Content-Range is not exposed by the content server, so browsers can not read it
+            expect(range.headers.get('content-range')).toBe(isBrowser ? null : 'bytes 1-2/5');
+        });
+
+        it('should answer preflights like the real API', async () => {
+            // Browsers can not send them on their own
+            if (isBrowser) return;
+            const preflight = (url: string) => fetch(url, {
+                method: 'OPTIONS',
+                headers: { Origin: 'http://localhost:8080', 'Access-Control-Request-Method': 'PUT', 'Access-Control-Request-Headers': 'content-range' }
+            });
+            const graph = await preflight(`${env.baseUrl}/v1.0${item(folder.id)}`);
+            expect(graph.headers.get('access-control-allow-methods')).toBe('DELETE, GET, OPTIONS, POST, PUT, PATCH');
+            const url = (await request('POST', byPath(randomName('.bin')) + ':/createUploadSession', {})).data.uploadUrl;
+            const session = await preflight(url);
+            expect([session.status, session.headers.get('cache-control'), session.headers.get('access-control-max-age')]).toEqual([200, 'private', '2592000']);
+            expect(session.headers.get('access-control-allow-methods')).toBe('GET, POST, PUT, DELETE, OPTIONS, HEAD, TRACE, CONNECT, PATCH, MERGE');
+            expect((await fetch(url, { method: 'DELETE' })).status).toBe(204);
+        });
+    });
 });

@@ -26,6 +26,8 @@ type UploadSession = {
     filename: string;
     expirationDateTime: string;
     received: Buffer;
+    /** The size of the file, known after the first chunk */
+    total?: number;
 };
 
 type NewItem = {
@@ -41,6 +43,9 @@ export class DriveStore {
     private deltaHistory: DriveItem[];
     // Track active upload sessions
     private uploadSessions: Map<string, UploadSession>;
+    /** How a session ended, the real API has different errors for both */
+    private endedUploadSessions = new Map<string, 'completed' | 'cancelled'>();
+    private readonly sessionSecret = crypto.randomBytes(32);
 
     constructor() {
         this.items = new Map();
@@ -217,6 +222,7 @@ export class DriveStore {
         this.items.clear();
         this.deltaHistory = [];
         this.uploadSessions.clear();
+        this.endedUploadSessions.clear();
 
         // Always recreate a standard root folder
         this.addItem(ROOT_ID, { name: 'root', parentId: '', isFolder: true }, {});
@@ -228,19 +234,36 @@ export class DriveStore {
         const expirationDateTime = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(); // 1 day
         this.uploadSessions.set(sessionId, { parentId, filename, expirationDateTime, received: Buffer.alloc(0) });
 
-        // Return a relative URL path to be prefixed by the router
+        // Return a relative URL path to be prefixed by the router.
+        // Like on the real API, the url is signed, a changed url is rejected.
         return {
-            uploadUrl: `/upload-sessions/${sessionId}`,
+            uploadUrl: `/upload-sessions/${sessionId}?tempauth=${this.signSession(sessionId)}`,
             expirationDateTime
         };
+    }
+
+    private signSession(sessionId: string): string {
+        return crypto.createHmac('sha256', this.sessionSecret).update(sessionId).digest('base64url');
+    }
+
+    isValidSessionSignature(sessionId: string, tempauth: unknown): boolean {
+        const expected = Buffer.from(this.signSession(sessionId));
+        const given = Buffer.from(typeof tempauth === 'string' ? tempauth : '');
+        return given.length === expected.length && crypto.timingSafeEqual(given, expected);
     }
 
     getUploadSession(sessionId: string): UploadSession | null {
         return this.uploadSessions.get(sessionId) || null;
     }
 
-    deleteUploadSession(sessionId: string): void {
-        this.uploadSessions.delete(sessionId);
+    getUploadSessionEnd(sessionId: string): 'completed' | 'cancelled' | undefined {
+        return this.endedUploadSessions.get(sessionId);
+    }
+
+    deleteUploadSession(sessionId: string, reason: 'completed' | 'cancelled' = 'completed'): void {
+        if (this.uploadSessions.delete(sessionId)) {
+            this.endedUploadSessions.set(sessionId, reason);
+        }
     }
 
     // Delta History (simulated changes API)
