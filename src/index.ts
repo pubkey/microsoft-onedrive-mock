@@ -3,7 +3,7 @@ import cors from 'cors';
 import { driveStore } from './store';
 import { createDownloadRouter, createV1Router } from './routes/v1';
 import { handleBatchRequest } from './batch';
-import { EXPOSED_HEADERS, sendBadRequest, sendError } from './responses';
+import { CONTENT_SERVER_EXPOSED_HEADERS, CONTENT_SERVER_MAX_AGE, EXPOSED_HEADERS, sendBadRequest, sendError } from './responses';
 import { simulateDelay } from './simulate-delay';
 import { AppConfig } from './types';
 
@@ -19,11 +19,33 @@ const createApp = (config: AppConfig = {}) => {
         // Must run before cors() to also delay the preflight requests
         app.use(simulateDelay);
     }
-    app.use(cors({
+    /**
+     * Downloads and upload sessions are on the content server, which has other CORS headers.
+     * It also allows more methods in the preflight, and has no Access-Control-Allow-Headers without a request for them.
+     */
+    const isContentServer = (req: Request) => req.path.startsWith('/download/') || req.path.startsWith('/v1.0/upload-sessions/');
+    app.use((req, res, next) => {
+        if (!isContentServer(req)) return next();
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Expose-Headers', CONTENT_SERVER_EXPOSED_HEADERS);
+        res.setHeader('Access-Control-Max-Age', CONTENT_SERVER_MAX_AGE);
+        if (req.method === 'OPTIONS') {
+            const requested = req.header('Access-Control-Request-Headers');
+            if (requested) res.setHeader('Access-Control-Allow-Headers', requested);
+            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, HEAD, TRACE, CONNECT, PATCH, MERGE');
+            res.setHeader('Cache-Control', 'private');
+            res.status(200).end();
+            return;
+        }
+        next();
+    });
+    const graphCors = cors({
+        methods: 'DELETE, GET, OPTIONS, POST, PUT, PATCH',
         exposedHeaders: EXPOSED_HEADERS,
         maxAge: 86400,
         optionsSuccessStatus: 200
-    }));
+    });
+    app.use((req, res, next) => isContentServer(req) ? next() : graphCors(req, res, next));
     app.disable('x-powered-by');
     app.set('etag', false);
 
@@ -46,9 +68,17 @@ const createApp = (config: AppConfig = {}) => {
 
     // For file contents and upload sessions, always parse as raw regardless of Content-Type.
     // This prevents express.json() from attempting to parse invalid JSON and crashing.
+    // Content is read without a Content-Type header too
+    const contentParser = express.raw({
+        type: () => true,
+        limit: '50mb',
+        verify: (req: Request, res, buf) => {
+            req.rawBody = buf;
+        }
+    });
     app.use((req, res, next) => {
         if (req.path.endsWith('/content') || req.path.includes('/upload-sessions')) {
-            rawParser(req, res, next);
+            contentParser(req, res, next);
         } else {
             next();
         }

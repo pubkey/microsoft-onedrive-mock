@@ -15,6 +15,7 @@
     "test:real": "ts-node scripts/check-token.ts && TEST_TARGET=real vitest run",
     "example:login": "ts-node examples/serve-login.ts",
     "example:device-login": "ts-node examples/device-login.ts",
+    "compare": "node scripts/compare-real-api.mjs",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix"
   },

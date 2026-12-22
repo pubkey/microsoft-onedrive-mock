@@ -17,9 +17,32 @@ export const EXPOSED_HEADERS = [
 export const CACHE_NO_STORE = 'no-store, no-cache, max-age=0, private';
 export const CACHE_PRIVATE = 'max-age=0, private';
 
+/**
+ * Downloads and upload sessions are answered by another server (my.microsoftpersonalcontent.com),
+ * which has its own CORS headers.
+ */
+export const CONTENT_SERVER_EXPOSED_HEADERS = 'Accept-Ranges, Content-Disposition, Content-Encoding, Content-Length, Content-Type, ' +
+    'Content-Version, CTag, ETag, X-ChatRecall-State, X-ChatRecall-Mode, X-ChatRecall-Generation, X-ChatRecall-Length, ' +
+    'X-ChatRecall-Offset, X-ChatRecall-Token, Location, nonencryptedplayback, P1, P2, P3, P4, RateLimit-Limit, RateLimit-Remaining, ' +
+    'RateLimit-Reset, Retry-After, spclientservicerequestduration, SPLogId, SPRequestDuration, SPRequestGuid, Timing-Allow-Origin, ' +
+    'Transfer-Encoding, WWW-Authenticate, X-Cdnbaseurl, X-Fluid-Epoch, X-Fluid-Retries, X-Fluid-SLTelemetry, X-Fluid-Telemetry, ' +
+    'X-MoveState, x-ms-diagnostics, Reauthid, X-Cache-Origin, X-MSEdge-Ref, X-ErrorCode, X-Errorsource, X-Errortype, ' +
+    'X-SP-Preprocessing-Status, X-VideoEncKey';
+export const CONTENT_SERVER_MAX_AGE = '2592000';
+
+/** The Cache-Control header of errors, errors that are not listed have none */
+const ERROR_CACHE_CONTROL: Record<string, string> = {
+    itemNotFound: CACHE_NO_STORE,
+    resourceModified: CACHE_NO_STORE,
+    nameAlreadyExists: 'private'
+};
+
 export function sendError(res: Response, status: number, code: string, message: string, innerCode?: string) {
     const requestId = crypto.randomUUID();
     res.locals.errorCode = code;
+    if (!res.getHeader('Cache-Control') && ERROR_CACHE_CONTROL[code]) {
+        res.setHeader('Cache-Control', ERROR_CACHE_CONTROL[code]);
+    }
     res.status(status).json({
         error: {
             code,
@@ -129,7 +152,8 @@ export function sendItem(req: Request, res: Response, item: DriveItem, status = 
     const body = selectFields(req, item);
     if (body['@odata.etag']) {
         res.setHeader('ETag', item.eTag);
-        res.setHeader('Cache-Control', 'no-cache, max-age=0, private');
+        // The content server of the upload sessions has its own header
+        if (!res.getHeader('Cache-Control')) res.setHeader('Cache-Control', 'no-cache, max-age=0, private');
     }
     res.status(status).json(body);
 }

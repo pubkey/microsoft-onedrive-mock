@@ -33,7 +33,12 @@ function getBody(req: Request): Buffer {
 /** Returns the item, or sends the error and returns null */
 function findItem(res: Response, id: string): DriveItem | null {
     if (!isValidId(id)) {
-        sendInvalidRequest(res);
+        // An id with a '!' is parsed as driveId!itemId, everything else is just not found
+        if (id.includes('!')) {
+            sendInvalidRequest(res);
+        } else {
+            sendError(res, 404, 'itemNotFound', 'Item not found');
+        }
         return null;
     }
     const item = driveStore.getItem(id);
@@ -152,6 +157,22 @@ export const createV1Router = () => {
             }
             return originalJson.call(this, body);
         };
+        next();
+    });
+
+    // Only the syntax of $select is checked, unknown fields are ignored
+    app.use((req, res, next) => {
+        const select = req.query.$select;
+        if (typeof select === 'string') {
+            let position = 0;
+            for (const field of select.split(',')) {
+                if (field.trim() === '') {
+                    sendBadRequest(res, `Parsing OData Select and Expand failed: An identifier was expected at position ${position}.`);
+                    return;
+                }
+                position += field.length + 1;
+            }
+        }
         next();
     });
 
@@ -286,6 +307,7 @@ export const createV1Router = () => {
                 item.name.toLowerCase().includes(query) &&
                 driveStore.isInside(item, folder.id);
         });
+        res.setHeader('Cache-Control', 'no-store');
         res.json({ value: results.map(item => selectFields(req, item)) });
     });
 
@@ -379,7 +401,9 @@ export const createV1Router = () => {
         const item = findItem(res, req.params.itemId as string);
         if (!item) return;
         if (!item.file) {
-            sendItemNotFound(res);
+            // A folder has no content, the real API has no message for this
+            res.setHeader('Cache-Control', CACHE_PRIVATE);
+            sendError(res, 404, 'UnknownError', '');
             return;
         }
         if (sendNotModifiedIfMatches(req, res, item.cTag)) return;
@@ -535,21 +559,54 @@ export const createV1Router = () => {
     });
 
     // --- Upload Sessions ---
-    app.put('/v1.0/upload-sessions/:sessionId', (req, res) => {
+    // They are answered by the content server, which has other caching headers than the Graph API
+    app.all('/v1.0/upload-sessions/:sessionId', (req, res, next) => {
         const sessionId = req.params.sessionId as string;
-        const session = driveStore.getUploadSession(sessionId);
-        if (!session) {
-            sendItemNotFound(res);
+        if (!driveStore.isValidSessionSignature(sessionId, req.query.tempauth)) {
+            res.setHeader('Cache-Control', 'private');
+            res.status(401).json({ error: { code: 'unauthenticated', innerError: { code: 'invalidSignature' }, message: 'Token contains invalid signature.' } });
             return;
         }
+        res.setHeader('Cache-Control', 'no-cache, no-store');
+        res.setHeader('Expires', '-1');
+        res.setHeader('Pragma', 'no-cache');
+        if (driveStore.getUploadSession(sessionId)) {
+            next();
+            return;
+        }
+        // Errors of the content server have no innerError
+        const message = driveStore.getUploadSessionEnd(sessionId) === 'completed'
+            ? 'The upload session was not found'
+            : 'The resource could not be found.';
+        res.status(404).json({ error: { code: 'itemNotFound', message } });
+    });
+
+    const sendSessionState = (res: Response, session: NonNullable<ReturnType<typeof driveStore.getUploadSession>>, status: number) => {
+        const received = session.received.length;
+        // With a known size, the end of the range is part of it
+        const range = received > 0 && session.total !== undefined ? `${received}-${session.total - 1}` : `${received}-`;
+        res.status(status).json({ expirationDateTime: session.expirationDateTime, nextExpectedRanges: [range] });
+    };
+
+    app.get('/v1.0/upload-sessions/:sessionId', (req, res) => {
+        sendSessionState(res, driveStore.getUploadSession(req.params.sessionId as string)!, 200);
+    });
+
+    app.delete('/v1.0/upload-sessions/:sessionId', (req, res) => {
+        driveStore.deleteUploadSession(req.params.sessionId as string, 'cancelled');
+        res.status(204).end();
+    });
+
+    app.put('/v1.0/upload-sessions/:sessionId', (req, res) => {
+        const sessionId = req.params.sessionId as string;
+        const session = driveStore.getUploadSession(sessionId)!;
 
         session.received = Buffer.concat([session.received, getBody(req)]);
         const total = parseInt(req.header('Content-Range')?.split('/')[1] || '', 10);
-        if (session.received.length < total) {
-            res.status(202).json({
-                expirationDateTime: session.expirationDateTime,
-                nextExpectedRanges: [`${session.received.length}-`]
-            });
+        if (!isNaN(total)) session.total = total;
+        // Without Content-Range, the whole file is in this request
+        if (!isNaN(total) && session.received.length < total) {
+            sendSessionState(res, session, 202);
             return;
         }
 
@@ -564,6 +621,11 @@ export const createV1Router = () => {
                 content: session.received
             }), 201);
         }
+    });
+
+    // An unknown segment after an item is handled like an unknown item
+    app.all('/v1.0/me/drive/items/:itemId/:segment', (req, res) => {
+        sendError(res, 404, 'itemNotFound', 'Item not found');
     });
 
     // Unknown routes
@@ -589,10 +651,29 @@ export const createDownloadRouter = () => {
             sendItemNotFound(res);
             return;
         }
-        // Has the same format as the eTag, but the number of the cTag
-        res.setHeader('ETag', item.cTag.replace('c:', ''));
+        // The ETag is the eTag of the item, the CTag has the numbers of the eTag and the cTag
+        const guid = item.eTag.match(/\{[^}]+\}/)![0];
+        res.setHeader('ETag', item.eTag);
+        res.setHeader('CTag', `${guid},${item.version},${item.contentVersion}`);
+        res.setHeader('Accept-Ranges', 'bytes');
+        // A dot is also encoded
+        const encodedName = encodeURIComponent(item.name).replace(/\./g, '%2E');
+        res.setHeader('Content-Disposition', `attachment;filename*=utf-8''${encodedName};filename="${item.name}"`);
         res.setHeader('Content-Type', item.file.mimeType);
-        res.end(item.content);
+
+        const content = item.content || Buffer.alloc(0);
+        const range = /^bytes=(\d*)-(\d*)$/.exec(req.header('Range') || '');
+        const size = content.length;
+        if (range && (range[1] || range[2])) {
+            const start = range[1] ? Number(range[1]) : Math.max(0, size - Number(range[2]));
+            const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
+            if (start <= end) {
+                res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+                res.status(206).end(content.subarray(start, end + 1));
+                return;
+            }
+        }
+        res.end(content);
     });
     return app;
 };

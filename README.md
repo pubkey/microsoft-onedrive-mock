@@ -80,6 +80,11 @@ To run tests against the real Microsoft Graph / OneDrive API instead of the mock
    ```bash
    npm run test:real
    ```
+4. Compare the mock with the real API. This sends the same requests to both, from Node.js and from Chromium,
+   and writes the differences to `compare-results/`. All requests happen in one folder that is deleted at the end.
+   ```bash
+   npm run compare
+   ```
 
 ## Contributing
 
